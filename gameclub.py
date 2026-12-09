@@ -18,6 +18,7 @@ import json
 import tempfile
 import threading
 import subprocess
+import shutil
 import urllib.request
 import urllib.parse
 import ssl
@@ -86,7 +87,7 @@ def _set_window_icon() -> None:
         pass
 
 
-APP_BUILD    = "2026-11-15 v48 (GameClub 1.0 - GameCube / Game Boy folders go to Emulation)"
+APP_BUILD    = "2026-12-09 v53 (GameClub 1.0 - Controller on UAC & Sign-in removed (Defender))"
 CONFIG_FILE  = os.path.join(os.path.expanduser("~"), ".games_browser_config.json")
 STATS_FILE   = os.path.join(os.path.expanduser("~"), ".games_browser_stats.json")
 SORT_MODES   = ["A\u2013Z", "Recently played", "Most played"]
@@ -119,7 +120,6 @@ DEFAULT_CONFIG = {
     "osk_pos":      "Bottom",         # where the on-screen keyboard opens
     "sgdb_api_key": "",
     "startup_with_windows": False,
-    "secure_desktop": False,    # controller works on UAC prompts & the sign-in screen
     "scan_subfolders": True,
     "last_tab":     1,      # 0=Apps, 1=PC Games, 2=Emulation
     "categories":   {},     # manual overrides: {normalized path: category}
@@ -1635,6 +1635,55 @@ def joyxoff_running() -> bool:
         return _joyxoff_window_open()
     except Exception:  # noqa: BLE001
         return False
+
+
+def _win_pid(hwnd) -> int:
+    """Process id that owns a window (0 if unknown)."""
+    import ctypes
+    from ctypes import wintypes
+    pid = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def _win_alive_family(pids) -> set:
+    """Which of these processes, or processes they started (children,
+    grandchildren…), are still running. A game that closes its splash screen
+    and loads, or a small starter exe that hands over to the real game, is
+    still "running" this way."""
+    if sys.platform != "win32" or not pids:
+        return set()
+    import ctypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
+                    ("th32ProcessID", ctypes.c_uint32), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", ctypes.c_uint32), ("cntThreads", ctypes.c_uint32),
+                    ("th32ParentProcessID", ctypes.c_uint32), ("pcPriClassBase", ctypes.c_int32),
+                    ("dwFlags", ctypes.c_uint32), ("szExeFile", ctypes.c_wchar * 260)]
+    k32  = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)             # TH32CS_SNAPPROCESS
+    if snap in (0, -1, ctypes.c_void_p(-1).value):
+        return set()
+    parent = {}
+    try:
+        e = PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            parent[e.th32ProcessID] = e.th32ParentProcessID
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    family = set(pids)
+    changed = True
+    while changed:                                  # add children of family members
+        changed = False
+        for pid, ppid in parent.items():
+            if ppid in family and pid not in family and pid != os.getpid():
+                family.add(pid)
+                changed = True
+    return {p for p in family if p in parent}
 
 
 def _win_process_exe(hwnd) -> str:
@@ -3206,7 +3255,6 @@ class SettingsScreen:
         ("SteamGridDB Key","sgdb_api_key", "path"),
         ("Scan Subfolders", "scan_subfolders", "bool"),
         ("Start with Windows", "startup_with_windows", "bool"),
-        ("Controller on UAC & Sign-in", "secure_desktop", "bool"),
         ("Button Style",  "button_style",  "choice", ["Xbox", "PlayStation", "Nintendo"]),
         ("Accent Colour", "accent",        "choice", list(ACCENTS)),
         ("Background",    "background",    "choice", ["Solid", "Wallpaper"]),
@@ -3923,8 +3971,8 @@ class App:
     TAB_SETTINGS = 3
     TAB_COUNT    = 4
     TAB_LABELS   = ["APPS", "PC GAMES", "EMULATION", "SETTINGS"]
-    TOPBAR_H     = _s(50)
-    TABBAR_H     = _s(35)
+    TOPBAR_H     = _s(56)     # one bar: clock | tabs | controller status
+    TABBAR_H     = 0
     BOTTOMBAR_H  = _s(62)
 
     @property
@@ -4043,6 +4091,15 @@ class App:
         set_input_mode("pad" if self.joy else "kbd")
         self._dbg_log(f"=== GameClub started, build {APP_BUILD} ===")
         self._drop_old_run_entry()        # tidy the "GamesBrowser" entry from GAMES days
+        if not self.config.get("old_secure_task_removed"):
+            # the removed "Controller on UAC & Sign-in" option left a SYSTEM task
+            def _cleanup():
+                if remove_old_secure_task():
+                    self.config["old_secure_task_removed"] = True
+                    self.config.pop("secure_desktop", None)
+                    self._dbg_log("old UAC & sign-in task: removed (or not there)")
+                    self._save_config()
+            _icon_executor.submit(_cleanup)
         self._migrate_from_padhub()       # one time only, after the rename
         self.stats = self._load_stats()   # {shortcut key: {"count","last","secs"}}
         self._play = None
@@ -4117,10 +4174,9 @@ class App:
         except OSError:
             pass
         on_start = bool(self.config.get("startup_with_windows"))
-        on_sec   = bool(self.config.get("secure_desktop"))
-        if on_start or on_sec:
+        if on_start:
             self._dbg_log("renamed to GameClub: setting up the startup options under the new name")
-            self._apply_startup(on_start, on_sec)
+            self._apply_startup(on_start)
 
     def _drop_old_run_entry(self):
         """Remove the old "GamesBrowser" Run entry — only if it's actually there."""
@@ -4136,26 +4192,16 @@ class App:
         except OSError:
             pass                                       # not there — nothing to do
 
-    def _apply_startup(self, startup_changed=True, secure_changed=True):
-        """Start with Windows / Controller on UAC & Sign-in. Called ONLY when you
-        switch one of them in Settings and save — never at every start (re-creating
+    def _apply_startup(self, startup_changed=True):
+        """Start with Windows. Called ONLY when you switch it in Settings and save — never at every start (re-creating
         startup tasks over and over is exactly what malware does, and Defender's
         "Persistence" detection reacts to it).
         • Installed GameClub.exe (runs as administrator): a scheduled task at sign-in.
         • Running the .py file: a "GameClub" entry in the Run key, as before."""
-        if sys.platform != "win32" or not (startup_changed or secure_changed):
+        if sys.platform != "win32" or not startup_changed:
             return
         want = bool(self.config.get("startup_with_windows"))
         use_task = getattr(sys, "frozen", False) and is_elevated()
-        if use_task and secure_changed:
-            # Controller on UAC prompts & the sign-in screen: the SYSTEM task
-            def sec_job(exe=sys.executable, on=bool(self.config.get("secure_desktop"))):
-                ok = set_secure_task(on, exe, os.path.abspath(CONFIG_FILE))
-                if on:
-                    self._dbg_log(f"UAC & sign-in controller task -> {'ok' if ok else 'failed'}")
-            _icon_executor.submit(sec_job)
-        if not startup_changed:
-            return
         if use_task:
             def job(exe=sys.executable, want=want):
                 ok = set_startup_task(want, exe)
@@ -5328,18 +5374,12 @@ class App:
                 self.path = self.config["start_folder"]
                 self._save_config()
                 self._apply_startup(
-                    before.get("startup_with_windows") != self.config.get("startup_with_windows"),
-                    before.get("secure_desktop") != self.config.get("secure_desktop"))
+                    before.get("startup_with_windows") != self.config.get("startup_with_windows"))
                 self.tab = self.last_cat_tab
                 t0 = time.time()
                 self._scan()
                 if self.status_color == C_RED and self.status_time >= t0:
                     return   # keep the scan's error (e.g. folder not found) visible
-                if self.config.get("secure_desktop") and not (
-                        getattr(sys, "frozen", False) and is_elevated()):
-                    self.set_status("Controller on UAC & Sign-in works only in the "
-                                    "installed GameClub (it runs as administrator)", error=True)
-                    return
                 self.set_status(self._settings_change_summary(before))
             return
 
@@ -5374,7 +5414,9 @@ class App:
 
     # ── Game tracking: come back when the game closes ─────────────────────────
     GAME_GONE_SECS  = 3.0    # game windows must stay gone this long (splash → game gaps)
-    GRACE_SECS      = 30     # after that, a new game window still hands the screen back
+    GRACE_SECS      = 90     # after that, a new game window still hands the screen back
+    LOADING_SECS    = 90     # game's windows gone but its process still runs (splash →
+                             # loading → game window): wait this long before coming back
     DESKTOP_SECS    = 3.0    # desktop / nothing in front this long → come back anyway
     GIVE_UP_SECS    = 600    # stop waiting for a game that never showed up
     IDLE_SECS       = 1.5    # desktop-only in front this long → come back
@@ -5392,7 +5434,8 @@ class App:
         self._grace = None
         self._launched_launcher = launched_launcher
         self._game = {"t": time.time(), "before": set(before), "hwnds": set(),
-                      "kind": {}, "gone_since": None}
+                      "pids": set(), "kind": {}, "gone_since": None, "family_t": 0.0,
+                      "family": set()}
         self._idle_since = None
 
     def _is_launcher_window(self, g, hwnd):
@@ -5410,6 +5453,38 @@ class App:
             g["kind"][hwnd] = k
             self._dbg_log(f"window {hwnd} '{exe}' -> {k}")
         return k != "game"
+
+    # Windows' own pop-ups (notifications, search…) are never the game
+    _SHELL_EXES = {"explorer.exe", "shellexperiencehost.exe", "searchhost.exe",
+                   "startmenuexperiencehost.exe", "textinputhost.exe", "lockapp.exe",
+                   "applicationframehost.exe", "systemsettings.exe", "ctfmon.exe"}
+
+    def _game_still_starting(self, g, now):
+        """Before the game's big window shows up: is something it started still
+        running? Small splash screens (too small to count as the game window, and
+        often never in front) and the processes behind them count."""
+        if now - g["t"] > 120:
+            return False
+        if now - g.get("start_t", 0) >= 2.0:
+            g["start_t"] = now
+            try:
+                for h in _win_all_visible():
+                    if h in g["before"] or h == self._hwnd or h in g.setdefault("seen", set()):
+                        continue
+                    g["seen"].add(h)
+                    exe = _win_process_exe(h)
+                    if exe in self._SHELL_EXES or self._is_launcher_window(g, h):
+                        continue
+                    pid = _win_pid(h)
+                    if pid:
+                        g.setdefault("pids", set()).add(pid)
+                fam = _win_alive_family(g.get("pids", set()))
+            except Exception:  # noqa: BLE001
+                fam = set()
+            if fam != g.get("family"):
+                self._dbg_log(f"game starting, its processes: {sorted(fam)}")
+            g["family"] = fam
+        return bool(g.get("family"))
 
     def _come_back(self, fg):
         """Bring the app to the front; minimize a store launcher that's in the way."""
@@ -5467,6 +5542,9 @@ class App:
                 for h in cands:
                     if h not in g["hwnds"] and not self._is_launcher_window(g, h):
                         g["hwnds"].add(h)
+                        pid = _win_pid(h)
+                        if pid:
+                            g.setdefault("pids", set()).add(pid)
 
                 if g["hwnds"]:
                     alive = any(u32.IsWindow(h) and u32.IsWindowVisible(h) for h in g["hwnds"])
@@ -5480,12 +5558,49 @@ class App:
                             idle_wait if ours_visible else self.DESKTOP_SECS)
                     else:
                         self._idle_since = None
+                    if alive and desktop_long:
+                        # Nothing in front but the game's window is still open and not
+                        # minimized: games often drop focus while switching to full
+                        # screen (Halo, RoboCop) — hand it back instead of coming back
+                        shown = [h for h in g["hwnds"] if u32.IsWindow(h)
+                                 and u32.IsWindowVisible(h) and not u32.IsIconic(h)]
+                        if shown and g.get("refocus", 0) < 3:
+                            g["refocus"] = g.get("refocus", 0) + 1
+                            h = g.get("last_fg") if g.get("last_fg") in shown else shown[-1]
+                            self._dbg_log(f"game lost focus -> giving it back "
+                                          f"(try {g['refocus']})")
+                            self._idle_since = None
+                            _win_bring_to_front(h)
+                            return
                     if alive and not desktop_long:
                         g["gone_since"] = None
+                        if fg in g["hwnds"]:
+                            g["last_fg"], g["refocus"] = fg, 0
+                        if fg in g["hwnds"] and not g.get("was_full") and self._fg_fullscreen(fg):
+                            g["was_full"] = True          # the real game has been on screen
+                        if fg in g["hwnds"] and ours_visible:
+                            # a small game window (launcher, splash) is in front while
+                            # GameClub still fills the screen behind it: step aside
+                            self._dbg_log("game window in front -> GameClub minimized")
+                            pygame.display.iconify()
                         return
                     if g["gone_since"] is None:
                         g["gone_since"] = now
-                    if desktop_long or now - g["gone_since"] >= self.GAME_GONE_SECS:
+                    loading = not g.get("was_full") or now - g["t"] < 60
+                    if not alive and loading and now - g["gone_since"] < self.LOADING_SECS:
+                        # Splash screen closed, real window not up yet: if the game's
+                        # process (or one it started) still runs, it's loading — wait.
+                        if now - g.get("family_t", 0) >= 2.0:
+                            g["family_t"] = now
+                            fam = _win_alive_family(g.get("pids", set()))
+                            if fam != g.get("family"):
+                                self._dbg_log(f"game windows gone, processes still running: "
+                                              f"{sorted(fam)}")
+                            g["family"] = fam
+                        if g.get("family"):
+                            self._idle_since = None
+                            return
+                    if (desktop_long and alive) or now - g["gone_since"] >= self.GAME_GONE_SECS:
                         self._dbg_log("game closed -> coming back" if not desktop_long
                                       else "nothing in front -> coming back")
                         self._idle_since = None
@@ -5506,7 +5621,10 @@ class App:
                     self._game = None                 # nothing started; we're in front anyway
                 elif desktop_fg:
                     self._idle_since = self._idle_since or now
-                    if now - self._idle_since >= self.IDLE_SECS * 2:
+                    if (now - self._idle_since >= self.IDLE_SECS * 2
+                            and self._game_still_starting(g, now)):
+                        self._idle_since = None       # a splash screen / loader is running
+                    elif now - self._idle_since >= self.IDLE_SECS * 2:
                         self._game = None             # launch abandoned, launcher closed
                         self._idle_since = None
                         self._come_back(fg)
@@ -5709,23 +5827,39 @@ class App:
         self.screen.blit(bar, (rect[0], rect[1]))
 
     def _draw_topbar(self):
+        """One top bar: clock on the left, tabs in the middle (drawn by
+        _draw_tabbar), controller status + battery on the right."""
         self._fill_bar((0, 0, self.width, self.TOPBAR_H))
-        pygame.draw.line(self.screen, C_GRAY, (0, self.TOPBAR_H), (self.width, self.TOPBAR_H), 1)
         mid_y = self.TOPBAR_H // 2
-        # 24-hour clock in place of the old "GAMES" title (same font, size and color)
         t = self.fonts["title"].render(time.strftime("%H:%M"), True, C_ACCENT2)
-        self.screen.blit(t, t.get_rect(midleft=(20, mid_y)))
-        right = self.width - _s(20)
+        self.screen.blit(t, t.get_rect(midleft=(_s(20), mid_y)))
+        self._clock_right = _s(20) + t.get_width()
+        self._draw_controller_status(self.width - _s(20), mid_y)
+
+    def _draw_controller_status(self, right, cy):
+        """"Controller connected" + battery %, or "Controller disconnected".
+        The text gets shorter if the tabs leave too little room."""
+        font = self.fonts["hint"]
+        bat_w = 0
         if self.joy:
             self._poll_battery()
-            bw = draw_battery(self.screen, self.fonts["hint"], right, mid_y,
-                              getattr(self, "_battery", None), C_GREEN)
-            if bw:
-                right -= bw + _s(14)
-            ci = self.fonts["hint"].render("Controller: " + self.joy.get_name()[:50], True, C_GREEN)
+            bat_w = draw_battery(self.screen, font, right, cy,
+                                 getattr(self, "_battery", None), C_GREEN)
+            if bat_w:
+                right -= bat_w + _s(12)
+            col, words = C_GREEN, ("Controller connected", "Connected")
         else:
-            ci = self.fonts["hint"].render("No Controller  -  Use Arrow Keys", True, C_YELLOW)
-        self.screen.blit(ci, ci.get_rect(midright=(right, mid_y)))
+            col, words = C_TEXT_DIM, ("Controller disconnected", "Disconnected")
+        room = right - getattr(self, "_tabs_right", 0) - _s(24)
+        txt = next((w for w in words if font.size(w)[0] + _s(16) <= room), "")
+        dot_r = _s(4)
+        if txt:
+            ci = font.render(txt, True, col)
+            r = ci.get_rect(midright=(right, cy))
+            self.screen.blit(ci, r)
+            right = r.left - _s(8)
+        if room > dot_r * 2:
+            pygame.draw.circle(self.screen, col, (right - dot_r, cy), dot_r)
 
     BATTERY_SECS = 30     # how often the controller battery is read
 
@@ -5759,29 +5893,32 @@ class App:
         """Tabs centred. With a controller, LB / RB sit right next to the first
         and last tab; with only a keyboard the "Tab · Switch Tab" hint stays on
         the right."""
-        y  = self.TOPBAR_H
-        h  = self.TABBAR_H
-        tw = 190
-        self._fill_bar((0, y, self.width, h))
+        y, h = 0, self.TOPBAR_H           # tabs live in the top bar now
+        # tabs only as wide as the longest label, so the clock and the
+        # controller status fit on the same line
+        tw = max(self.fonts["tab"].size(l)[0] for l in self.TAB_LABELS) + _s(28)
         n     = len(self.TAB_LABELS)
         total = n * tw + (n - 1) * 8
         x0    = (self.width - total) // 2
+        font  = self.fonts["hint"]
+        # small screens: never let the LB key cover the clock
+        lb_left = x0 - _s(12) - _btn_size(font, "LB")[0]
+        min_left = getattr(self, "_clock_right", 0) + _s(16)
+        if lb_left < min_left:
+            x0 += min_left - lb_left
         for i, label in enumerate(self.TAB_LABELS):
-            tr     = pygame.Rect(x0 + i * (tw + 8), y + 5, tw, h - 9)
+            tr     = pygame.Rect(x0 + i * (tw + 8), y + _s(9), tw, h - _s(18))
             active = self.tab == i
             draw_tab(self.screen, tr, active)
             col = C_WHITE if active else C_TEXT_DIM
             lt  = self.fonts["tab"].render(label, True, col)
             self.screen.blit(lt, lt.get_rect(center=tr.center))
         cy, font = y + h // 2, self.fonts["hint"]
-        if _input_mode == "kbd":
-            tab_hints = [("RB", "Switch Tab")]
-            hw = hints_width(font, tab_hints)
-            draw_hints(self.screen, font, tab_hints, self.width - hw - _s(20), cy)
-        else:
-            lbw = _btn_size(font, "LB")[0]
-            draw_button(self.screen, font, "LB", x0 - _s(12) - lbw, cy)
-            draw_button(self.screen, font, "RB", x0 + total + _s(12), cy)
+        # LB / RB (keyboard: Shift+Tab / Tab) right next to the first and last tab
+        lbw = _btn_size(font, "LB")[0]
+        draw_button(self.screen, font, "LB", x0 - _s(12) - lbw, cy)
+        draw_button(self.screen, font, "RB", x0 + total + _s(12), cy)
+        self._tabs_right = x0 + total + _s(12) + _btn_size(font, "RB")[0]
         pygame.draw.line(self.screen, C_ACCENT, (0, y + h - 1), (self.width, y + h - 1), 2)
 
     def _draw_grid(self):
@@ -6299,9 +6436,9 @@ class App:
         return ("LT", "RT") if self._clicks_swapped() else ("RT", "LT")
 
     def _desktop_mouse_ready(self):
-        """Mouse mode: whenever GAMES is in the background (Go to Desktop, Alt+Tab to
-        a browser…) — but never over a full-screen app, and never over a game that
-        was launched from GAMES (even a windowed one).
+        """Mouse mode: whenever GameClub is in the background (Desktop, Alt+Tab to
+        a browser…) — but never over a full-screen app or game. A launched game's
+        window that isn't full screen (its launcher, settings window…) gets it.
         Exception: something started from the APPS tab (a browser, Kodi, a media
         player…) always gets mouse mode, even when it runs full screen."""
         if not (self.joy and not self._joyxoff and sys.platform == "win32"):
@@ -6320,7 +6457,9 @@ class App:
         entry = getattr(self, "_game_entry", None)
         from_apps = bool(g) and bool(entry) and entry.get("cat") == "apps"
         if g and fg in g.get("hwnds", ()):
-            return from_apps                        # launched app: yes / game: no
+            # launched app: always; game: only while it's in a window (its own
+            # launcher / settings window, e.g. Shadow of the Tomb Raider)
+            return from_apps or not self._fg_fullscreen(fg)
         if from_apps:
             # a window the launched app opened later (e.g. its full-screen player)
             tgt = os.path.basename((entry.get("target") or "").replace("\\", "/")).lower()
@@ -6467,6 +6606,9 @@ class App:
             return
         if not getattr(self, "_dm_active", False):
             self._dbg_log("desktop mouse ON")
+            # GameClub's window may still be behind a small game launcher: don't
+            # let it hide the pointer when it leaves the launcher's borders
+            pygame.mouse.set_visible(True)
         self._dm_active = True
         dm = getattr(self, "_dm", None)
         if dm is None:
@@ -7549,7 +7691,7 @@ class App:
 
             # Draw bars AFTER content so they cleanly mask any grid overflow
             self._draw_topbar()
-            self._draw_tabbar()
+            self._draw_tabbar()   # draws into the top bar and records _tabs_right
             self._draw_bottombar()
             # Settings text field being typed with the controller: keyboard on top
             if self.tab == self.TAB_SETTINGS and self.settings.editing and self.settings.kbd:
@@ -7602,333 +7744,31 @@ class App:
             pygame.display.flip()
 
 
-# ── Controller on UAC prompts & the sign-in screen (like JoyXoff) ─────────────
-# UAC prompts and the sign-in screen live on Windows' locked "Winlogon" desktop,
-# where only LocalSystem programs may move the pointer or press keys. So, when the
-# option is on, GameClub registers a scheduled task that runs GameClub.exe as SYSTEM
-# from boot ("--secure-service"). That copy starts a tiny helper in the signed-in
-# session, ON the Winlogon desktop ("--secure-helper"), which reads the controller
-# through XInput and works as a mouse — but only while that desktop is showing.
-SECURE_TASK = "GameClub Secure Desktop"
-SECURE_DIR  = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "GameClub")
-SECURE_LOG  = os.path.join(SECURE_DIR, "secure_desktop_log.txt")
-
-_SECURE_TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>GameClub: controller on UAC prompts and the sign-in screen</Description></RegistrationInfo>
-  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
-  <Principals>
-    <Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>4</Priority>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure>
-    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
-  </Settings>
-  <Actions Context="Author">
-    <Exec><Command>"{exe}"</Command><Arguments>--secure-service --config "{cfg}"</Arguments></Exec>
-  </Actions>
-</Task>
-"""
+# ── Leftover from the removed "Controller on UAC & Sign-in" option ────────────
+# It used a scheduled task running as SYSTEM from boot. Microsoft Defender flagged
+# GameClub for it (Behavior:Win32/Persistence.A!ml), so the option is gone and an
+# old task is removed once.
+OLD_SECURE_TASK = "GameClub Secure Desktop"
+OLD_SECURE_DIR  = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "GameClub")
 
 
-def _slog(msg):
-    try:
-        os.makedirs(SECURE_DIR, exist_ok=True)
-        if os.path.exists(SECURE_LOG) and os.path.getsize(SECURE_LOG) > 200_000:
-            os.replace(SECURE_LOG, SECURE_LOG + ".old")
-        with open(SECURE_LOG, "a", encoding="utf-8") as fh:
-            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
-    except OSError:
-        pass
-
-
-def set_secure_task(enable: bool, exe: str = "", cfg: str = "") -> bool:
-    """Create + start (or stop + remove) the SYSTEM task. Needs administrator."""
-    from xml.sax.saxutils import escape
+def remove_old_secure_task() -> bool:
+    """Delete the old SYSTEM task if it's still there. True if it was removed
+    (or was never there)."""
+    if sys.platform != "win32":
+        return True
     run = lambda *a: subprocess.run(["schtasks", *a], capture_output=True,
-                                    creationflags=CREATE_NO_WINDOW)
+                                    creationflags=0x08000000)      # CREATE_NO_WINDOW
     try:
-        if not enable:
-            run("/End", "/TN", SECURE_TASK)
-            return run("/Delete", "/TN", SECURE_TASK, "/F").returncode == 0
-        xml  = _SECURE_TASK_XML.format(exe=escape(exe), cfg=escape(cfg))
-        path = os.path.join(tempfile.gettempdir(), "padhub_secure_task.xml")
-        with open(path, "w", encoding="utf-16") as fh:
-            fh.write(xml)
-        ok = run("/Create", "/TN", SECURE_TASK, "/XML", path, "/F").returncode == 0
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        if ok:
-            run("/Run", "/TN", SECURE_TASK)          # start now, not only after a reboot
-        return ok
+        if run("/Query", "/TN", OLD_SECURE_TASK).returncode != 0:
+            return True                                            # not there
+        run("/End", "/TN", OLD_SECURE_TASK)
+        ok = run("/Delete", "/TN", OLD_SECURE_TASK, "/F").returncode == 0
     except Exception:  # noqa: BLE001
         return False
+    shutil.rmtree(OLD_SECURE_DIR, ignore_errors=True)
+    return ok
 
-
-def _input_desktop_name() -> str:
-    """Name of the desktop that gets input now: "Default", or "Winlogon" while a
-    UAC prompt / the sign-in or lock screen is showing."""
-    import ctypes
-    from ctypes import wintypes
-    u32 = ctypes.windll.user32
-    u32.OpenInputDesktop.restype = wintypes.HANDLE
-    h = u32.OpenInputDesktop(0, False, 0x0001)          # DESKTOP_READOBJECTS
-    if not h:
-        return ""
-    try:
-        buf, need = ctypes.create_unicode_buffer(256), wintypes.DWORD()
-        if u32.GetUserObjectInformationW(wintypes.HANDLE(h), 2, buf, ctypes.sizeof(buf),
-                                         ctypes.byref(need)):
-            return buf.value
-        return ""
-    finally:
-        u32.CloseDesktop(wintypes.HANDLE(h))
-
-
-def _xinput_pad():
-    """(buttons, lt, rt, lx, ly, rx, ry) of the first connected XInput pad, or None.
-    Sticks −1…1 (y up = negative, like SDL), triggers 0…1."""
-    import ctypes
-
-    class GP(ctypes.Structure):
-        _fields_ = [("wButtons", ctypes.c_ushort), ("bLeftTrigger", ctypes.c_ubyte),
-                    ("bRightTrigger", ctypes.c_ubyte), ("sThumbLX", ctypes.c_short),
-                    ("sThumbLY", ctypes.c_short), ("sThumbRX", ctypes.c_short),
-                    ("sThumbRY", ctypes.c_short)]
-
-    class ST(ctypes.Structure):
-        _fields_ = [("dwPacketNumber", ctypes.c_uint32), ("Gamepad", GP)]
-    dll = None
-    for name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
-        try:
-            dll = getattr(ctypes.windll, name)
-            break
-        except OSError:
-            continue
-    if dll is None:
-        return None
-    for i in range(4):
-        st = ST()
-        if dll.XInputGetState(i, ctypes.byref(st)) == 0:
-            g = st.Gamepad
-            n = lambda v: max(-1.0, min(1.0, v / 32767.0))
-            return (g.wButtons, g.bLeftTrigger / 255.0, g.bRightTrigger / 255.0,
-                    n(g.sThumbLX), -n(g.sThumbLY), n(g.sThumbRX), -n(g.sThumbRY))
-    return None
-
-
-def run_secure_helper(cfg_path, parent_pid):
-    """Runs as SYSTEM on the Winlogon desktop. Mouse mode while it's showing:
-    pointer + scroll sticks and click triggers (as set in GameClub), D-pad = arrow
-    keys, A = Space (press the focused button), B = Esc (No / cancel)."""
-    import ctypes
-    from ctypes import wintypes
-    u32 = ctypes.windll.user32
-    _slog(f"helper started (pid {os.getpid()})")
-    cfg, cfg_t, check_t = {}, 0.0, 0.0
-    was_on, joyx = False, False
-    held = {"lt": False, "rt": False}
-    keys = {}
-    acc = [0.0, 0.0, 0.0, 0.0]
-    while True:
-        now = time.time()
-        if now - check_t > 1.0:
-            check_t = now
-            if parent_pid and not _pid_alive(parent_pid):
-                _slog("helper: service gone -> exit")
-                return
-            try:
-                joyx = joyxoff_running()             # JoyXoff does this itself
-            except Exception:  # noqa: BLE001
-                joyx = False
-        if now - cfg_t > 5.0:
-            cfg_t = now
-            try:
-                with open(cfg_path, encoding="utf-8") as fh:
-                    cfg = json.load(fh)
-            except (OSError, ValueError):
-                pass
-        on = not joyx and _input_desktop_name().lower() == "winlogon"
-        if on != was_on:
-            _slog("secure desktop " + ("showing -> controller on" if on else "gone -> idle"))
-            if on:
-                try:                                  # make sure we act on that desktop
-                    u32.OpenInputDesktop.restype = wintypes.HANDLE
-                    hd = u32.OpenInputDesktop(0, False, 0x10000000)   # GENERIC_ALL
-                    if hd:
-                        u32.SetThreadDesktop(wintypes.HANDLE(hd))
-                except Exception:  # noqa: BLE001
-                    pass
-            else:
-                for name, right in (("rt", False), ("lt", True)):
-                    if held[name]:
-                        mouse_button(False, right=right)
-                        held[name] = False
-            was_on = on
-        if not on:
-            time.sleep(0.15)
-            continue
-        pad = _xinput_pad()
-        if pad is None:
-            time.sleep(0.05)
-            continue
-        btn, lt, rt, lx, ly, rx, ry = pad
-        if cfg.get("mouse_stick", "Right stick") == "Right stick":
-            lx, ly, rx, ry = rx, ry, lx, ly
-        lvl = lambda k, d: max(1, min(10, int(cfg.get(k, d) or d)))
-        speed, scroll = lvl("mouse_speed", 3), lvl("mouse_scroll", 4)
-        width = u32.GetSystemMetrics(0) or 1920
-        top_px_s = (200 + 230 * (speed - 1)) * (width / 1920)
-        dz, mag = 0.12, math.hypot(lx, ly)
-        if mag > dz:
-            k = ((mag - dz) / (1 - dz)) ** 1.8 * (top_px_s / 60) / mag
-            acc[0] += lx * k
-            acc[1] += ly * k
-            mx, my = int(acc[0]), int(acc[1])
-            if mx or my:
-                pt = wintypes.POINT()
-                u32.GetCursorPos(ctypes.byref(pt))
-                u32.SetCursorPos(pt.x + mx, pt.y + my)
-                acc[0] -= mx
-                acc[1] -= my
-        for i, val, horiz, sign in ((3, ry, False, -1), (2, rx, True, 1)):
-            if abs(val) > 0.2:
-                acc[i] += sign * (1 if val > 0 else -1) * ((abs(val) - 0.2) / 0.8) ** 1.5 * scroll * 4
-                step = int(acc[i])
-                if step:
-                    mouse_wheel(step, horizontal=horiz)
-                    acc[i] -= step
-            else:
-                acc[i] = 0.0
-        swapped = cfg.get("mouse_clicks", "").startswith("LT left")
-        left_v, right_v = (lt, rt) if swapped else (rt, lt)
-        for name, val, right in (("rt", left_v, False), ("lt", right_v, True)):
-            down = val > 0.3 if held[name] else val > 0.5
-            if down != held[name]:
-                mouse_button(down, right=right)
-                held[name] = down
-        # D-pad = arrows (repeat while held), A = Space, B = Esc
-        for bit, vk, rep in ((0x0004, VK_LEFT, True), (0x0008, VK_RIGHT, True),
-                             (0x0001, VK_UP, True), (0x0002, VK_DOWN, True),
-                             (0x1000, 0x20, False), (0x2000, 0x1B, False)):
-            pressed, t0 = bool(btn & bit), keys.get(vk)
-            if not pressed:
-                keys.pop(vk, None)
-                continue
-            if t0 is None:
-                keys[vk] = now
-                keys[-vk] = now
-                send_arrow(vk) if vk in (VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN) else send_vk(vk)
-            elif rep and now - t0 > 0.4 and now - keys.get(-vk, 0) > 0.07:
-                keys[-vk] = now
-                send_arrow(vk)
-        time.sleep(1 / 60)
-
-
-def run_secure_service(cfg_path):
-    """Runs as SYSTEM (scheduled task, from boot). Keeps one helper running in the
-    signed-in console session on its Winlogon desktop; follows session changes."""
-    import ctypes
-    from ctypes import wintypes
-    k32, a32 = ctypes.windll.kernel32, ctypes.windll.advapi32
-
-    class SI(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
-                    ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
-                    ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
-                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
-                    ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
-                    ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
-                    ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
-                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
-                    ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
-
-    class PI(ctypes.Structure):
-        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
-                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
-
-    def launch(session):
-        tok, dup = wintypes.HANDLE(), wintypes.HANDLE()
-        if not a32.OpenProcessToken(wintypes.HANDLE(k32.GetCurrentProcess()), 0x01FF,
-                                    ctypes.byref(tok)):     # TOKEN_ALL_ACCESS (basic)
-            _slog(f"OpenProcessToken failed ({k32.GetLastError()})")
-            return None
-        try:
-            if not a32.DuplicateTokenEx(tok, 0x02000000, None, 2, 1, ctypes.byref(dup)):
-                _slog(f"DuplicateTokenEx failed ({k32.GetLastError()})")
-                return None
-            sid = wintypes.DWORD(session)
-            if not a32.SetTokenInformation(dup, 12, ctypes.byref(sid), 4):   # TokenSessionId
-                _slog(f"SetTokenInformation failed ({k32.GetLastError()})")
-                return None
-            exe = sys.executable
-            cmd = ctypes.create_unicode_buffer(
-                f'"{exe}" --secure-helper --config "{cfg_path}" --parent {os.getpid()}')
-            si, pi = SI(), PI()
-            si.cb = ctypes.sizeof(SI)
-            si.lpDesktop = "winsta0\\winlogon"
-            if not a32.CreateProcessAsUserW(dup, None, cmd, None, None, False,
-                                            CREATE_NO_WINDOW, None, os.path.dirname(exe),
-                                            ctypes.byref(si), ctypes.byref(pi)):
-                _slog(f"CreateProcessAsUser failed ({k32.GetLastError()})")
-                return None
-            k32.CloseHandle(pi.hThread)
-            _slog(f"helper launched in session {session} (pid {pi.dwProcessId})")
-            return pi
-        finally:
-            k32.CloseHandle(tok)
-            if dup:
-                k32.CloseHandle(dup)
-
-    _slog(f"service started (pid {os.getpid()}), config: {cfg_path}")
-    helper, helper_session, cfg_t = None, None, 0.0
-    while True:
-        now = time.time()
-        if now - cfg_t > 10.0:                         # option switched off? stop
-            cfg_t = now
-            try:
-                with open(cfg_path, encoding="utf-8") as fh:
-                    if not json.load(fh).get("secure_desktop", False):
-                        _slog("option is off -> service exit")
-                        if helper:
-                            k32.TerminateProcess(helper.hProcess, 0)
-                        return
-            except (OSError, ValueError):
-                pass
-        k32.WTSGetActiveConsoleSessionId.restype = ctypes.c_uint32
-        session = k32.WTSGetActiveConsoleSessionId()
-        alive = helper is not None and k32.WaitForSingleObject(helper.hProcess, 0) == 0x102
-        if session != 0xFFFFFFFF and (not alive or session != helper_session):
-            if alive:
-                k32.TerminateProcess(helper.hProcess, 0)
-            if helper is not None:
-                k32.CloseHandle(helper.hProcess)
-            helper, helper_session = launch(session), session
-            if helper is None:
-                time.sleep(5)
-        time.sleep(1.0)
-
-
-def _arg(name, default=""):
-    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[:-1] else default
-
-
-if __name__ == "__main__" and "--secure-service" in sys.argv:
-    run_secure_service(_arg("--config", CONFIG_FILE))
-    sys.exit()
-if __name__ == "__main__" and "--secure-helper" in sys.argv:
-    try:
-        run_secure_helper(_arg("--config", CONFIG_FILE), int(_arg("--parent", "0") or 0))
-    except Exception as exc:  # noqa: BLE001
-        _slog(f"helper crashed: {exc!r}")
-    sys.exit()
 
 if __name__ == "__main__":
     print(f"{APP_NAME} build: {APP_BUILD}")
