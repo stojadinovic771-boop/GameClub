@@ -17,12 +17,12 @@ SetCompressorDictSize 32
 ;--------------------------------
 ; Version info embedded in the EXE
 
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey "ProductName"     "GameClub"
-VIAddVersionKey "ProductVersion"  "1.0.0"
+VIAddVersionKey "ProductVersion"  "1.1.0"
 VIAddVersionKey "CompanyName"     "Nikola Stojadinovic"
 VIAddVersionKey "FileDescription" "GameClub Installer"
-VIAddVersionKey "FileVersion"     "1.0.0"
+VIAddVersionKey "FileVersion"     "1.1.0"
 VIAddVersionKey "LegalCopyright"  "Copyright (c) 2026 Nikola Stojadinovic"
 
 ;--------------------------------
@@ -83,7 +83,7 @@ Function .onInit
     ReadRegStr $1 HKLM "Software\PadHub" "InstallPath"
     MessageBox MB_YESNO|MB_ICONQUESTION \
         "PadHub is installed - GameClub is its new name.$\n$\nRemove PadHub now? Your settings, covers and play stats are kept." \
-        IDNO games
+        /SD IDNO IDNO games
     nsExec::Exec 'taskkill /f /im PadHub.exe'
     StrCmp $1 "" 0 +3
         ExecWait '$0 /S'
@@ -97,7 +97,7 @@ Function .onInit
     ReadRegStr $1 HKLM "Software\GAMES" "InstallPath"
     MessageBox MB_YESNO|MB_ICONQUESTION \
         "An older version of this app (GAMES) is installed.$\n$\nRemove it now? GameClub replaces it - your settings, covers and play stats are kept." \
-        IDNO done
+        /SD IDNO IDNO done
     nsExec::Exec 'taskkill /f /im GAMES.exe'
     StrCmp $1 "" 0 +3
         ExecWait '$0 /S'
@@ -124,13 +124,13 @@ Section "GameClub (required)" SecMain
 
     ; Write install path to registry
     WriteRegStr HKLM "Software\GameClub" "InstallPath" "$INSTDIR"
-    WriteRegStr HKLM "Software\GameClub" "Version"     "1.0.0"
+    WriteRegStr HKLM "Software\GameClub" "Version"     "1.1.0"
 
     ; Add/Remove Programs entry
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
                   "DisplayName"     "GameClub"
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
-                  "DisplayVersion"  "1.0.0"
+                  "DisplayVersion"  "1.1.0"
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
                   "Publisher"       "Nikola Stojadinovic"
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \

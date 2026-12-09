@@ -1,7 +1,7 @@
 # GameClub
 
 **A couch-friendly game launcher for Windows, built for a controller.**
-Put your games, emulators and apps on one big-screen menu, launch them with the pad, and keep using the pad everywhere else in Windows — as a mouse, a keyboard, and even on UAC prompts.
+Put your games, emulators and apps on one big-screen menu, launch them with the pad, and keep using the pad everywhere else in Windows — as a mouse and a keyboard.
 
 > Free for personal and other noncommercial use — see [License](#license).
 
@@ -23,14 +23,13 @@ Put your games, emulators and apps on one big-screen menu, launch them with the 
 - The mouse pointer is hidden over full-screen games while you use the pad.
 
 **Controller everywhere else**
-- **Desktop mouse:** stick = pointer, other stick = scroll, triggers = clicks, D-pad = arrow keys. Turns itself off over full-screen games (but stays on for anything started from the Apps tab).
+- **Desktop mouse:** stick = pointer, other stick = scroll, triggers = clicks, D-pad = arrow keys. Turns itself off over full-screen games, but works on a game's own launcher window and on anything started from the Apps tab.
 - **On-screen keyboard:** **VIEW + X** — for launcher logins and settings windows.
-- **Controller on UAC & Sign-in** (optional): use the pad on UAC prompts and the sign-in screen.
 
 **Devices**
 - **Pair a controller** over Bluetooth with no keyboard: if GameClub starts and no controller is connected, it searches and pairs one by itself.
 - **Pair headphones** from the Power menu — only headphones/headsets are paired, and sound switches to them.
-- Controller **battery** in the top bar (exact % for Xbox pads and GameSir Cyclone 2 with the optional packages).
+- **Top bar** with the clock, tabs and controller status: *Connected* / *Disconnected* with battery % (exact % for Xbox pads and GameSir Cyclone 2 with the optional packages).
 
 ## Screenshots
 
