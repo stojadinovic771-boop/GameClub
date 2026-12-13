@@ -29,7 +29,7 @@ Put your games, emulators and apps on one big-screen menu, launch them with the 
 **Devices**
 - **Pair a controller** over Bluetooth with no keyboard: if GameClub starts and no controller is connected, it searches and pairs one by itself.
 - **Pair headphones** from the Power menu — only headphones/headsets are paired, and sound switches to them.
-- **Top bar** with the clock, tabs and controller status: *Connected* / *Disconnected* with battery % (exact % for Xbox pads and GameSir Cyclone 2 with the optional packages).
+- **Controller status** in the bottom bar: *Connected* / *Disconnected* with battery % (exact % for Xbox pads and GameSir Cyclone 2 with the optional packages).
 
 ## Screenshots
 
@@ -70,6 +70,8 @@ Shortcuts\
 Without subfolders, GameClub sorts shortcuts by what they point to (emulators and ROMs → Emulation, known apps → Apps, the rest → PC Games). Turn on **Scan Subfolders** in Settings to include nested folders.
 
 ## Controls
+
+The same list is in GameClub under **Settings → Controls** (LT / RT to switch pages, D-pad to scroll).
 
 | Controller | Keyboard | In GameClub |
 |---|---|---|
