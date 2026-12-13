@@ -87,7 +87,7 @@ def _set_window_icon() -> None:
         pass
 
 
-APP_BUILD    = "2026-12-09 v53 (GameClub 1.0 - Controller on UAC & Sign-in removed (Defender))"
+APP_BUILD    = "2026-12-13 v54 (GameClub 1.1 - Controls page in Settings; controller status in the bottom bar)"
 CONFIG_FILE  = os.path.join(os.path.expanduser("~"), ".games_browser_config.json")
 STATS_FILE   = os.path.join(os.path.expanduser("~"), ".games_browser_stats.json")
 SORT_MODES   = ["A\u2013Z", "Recently played", "Most played"]
@@ -3291,18 +3291,44 @@ class SettingsScreen:
         self._edit_t     = 0.0
 
     # Two pages: GameClub's own settings, and the controller-as-mouse outside GameClub
-    PAGES      = ("GameClub", "Desktop & Mouse")
+    PAGES      = ("GameClub", "Desktop & Mouse", "Controls")
+    CONTROLS_PAGE = 2
+    # (controller glyphs, keyboard keys, what it does) — "~text" is plain text
+    CONTROLS = [
+        (["D-pad", "/", "LS"],   ["arrows"],                   "Move"),
+        (["A"],                  ["Enter"],                    "Launch / select"),
+        (["B"],                  ["Backspace"],                "Back / cancel"),
+        (["LB", "/", "RB"],      ["Shift+Tab", "/", "Tab"],    "Switch tab"),
+        (["LT", "/", "RT"],      ["PgUp", "/", "PgDn"],        "Previous / next category"),
+        (["X"],                  ["X"],                        "Options (move, set category, manage)"),
+        (["Y"],                  ["Y"],                        "Choose cover"),
+        (["VIEW"],               ["F2"],                       "Categories rail (Apps tab: Manage)"),
+        (["START"],              ["Esc"],                      "Power menu"),
+        (["RS", "~press in"],    ["S"],                        "Change sort order"),
+        (["~\u2014"],            ["F1"],                       "Help (all shortcuts)"),
+    ]
+    CONTROLS_OUTSIDE = [
+        (["VIEW", "+", "START"], "Hold 1 s \u2014 come back to GameClub"),
+        (["VIEW", "+", "X"],     "On-screen keyboard"),
+    ]
+    CTRL_ROW_H = _s(34)
+
+    def _controls_height(self):
+        rh = self.CTRL_ROW_H
+        return rh + len(self.CONTROLS) * rh + _s(14) + rh + len(self.CONTROLS_OUTSIDE) * rh + rh
     MOUSE_KEYS = {"desktop_mouse", "mouse_speed", "mouse_accel", "mouse_scroll",
                   "mouse_stick", "mouse_clicks", "osk_pos"}
 
     def _page_opts(self, page):
+        if page == self.CONTROLS_PAGE:
+            return []                       # an info page, nothing to change
         return [o for o in self.OPTIONS if (o[1] in self.MOUSE_KEYS) == (page == 1)]
 
     def _opts(self):
         return self._page_opts(getattr(self, "page", 0))
 
     def switch_page(self, step):
-        cur = getattr(self, "page_cursor", {0: 0, 1: 0})
+        cur = getattr(self, "page_cursor", {0: 0, 1: 0, 2: 0})
         cur[getattr(self, "page", 0)] = self.cursor
         self.page = (getattr(self, "page", 0) + step) % len(self.PAGES)
         self.page_cursor = cur
@@ -3526,6 +3552,13 @@ class SettingsScreen:
             self.switch_page(-1 if btn == "LT" else 1)
             return None
         opts = self._opts()
+        if not opts:                        # Controls page: up / down only scroll
+            if btn in ("up", "down"):
+                *_, vis_h, content_h = self._layout()
+                step = self.CTRL_ROW_H * (1 if btn == "down" else -1)
+                self.target_sy = float(max(0, min(max(0, content_h - vis_h),
+                                                  self.target_sy + step)))
+            return None
         if btn == "up":
             self.cursor = (self.cursor - 1) % len(opts)
             self._scroll_to_settings_cursor()
@@ -3566,10 +3599,13 @@ class SettingsScreen:
     def _layout(self):
         """Panel geometry shared by drawing and scrolling."""
         pw         = min(_s(700), self.width - _s(80))
-        content_h  = len(self._opts()) * self.ROW_H - self.ROW_GAP
-        # panel height from the longer page, so it doesn't jump when switching
+        if getattr(self, "page", 0) == self.CONTROLS_PAGE:
+            content_h = self._controls_height()
+        else:
+            content_h = len(self._opts()) * self.ROW_H - self.ROW_GAP
+        # panel height from the longest page, so it doesn't jump when switching
         tallest    = max(len(self._page_opts(p)) for p in range(len(self.PAGES)))
-        full_h     = tallest * self.ROW_H - self.ROW_GAP
+        full_h     = max(tallest * self.ROW_H - self.ROW_GAP, self._controls_height())
         top_margin = App.TOPBAR_H + App.TABBAR_H + _s(20)
         bot_margin = App.BOTTOMBAR_H + _s(20)
         max_ph     = self.height - top_margin - bot_margin
@@ -3597,15 +3633,16 @@ class SettingsScreen:
         draw_panel(surf, rect, _s(18))
         # header: the two pages as tabs, with LT / RT on either side
         page = getattr(self, "page", 0)
-        tw, th = min(_s(230), (pw - _s(150)) // 2), _s(36)
-        tx = px + (pw - 2 * tw - _s(10)) // 2
+        n      = len(self.PAGES)
+        tw, th = min(_s(210), (pw - _s(150) - _s(10) * (n - 1)) // n), _s(36)
+        tx = px + (pw - n * tw - _s(10) * (n - 1)) // 2
         ty = py + (self.HEADER_H - th) // 2
         for i, label in enumerate(self.PAGES):
             tr = pygame.Rect(tx + i * (tw + _s(10)), ty, tw, th)
             draw_tab(surf, tr, i == page)
             lt = self.fonts["tab"].render(label, True, C_WHITE if i == page else C_TEXT_DIM)
             surf.blit(lt, lt.get_rect(center=tr.center))
-        for btn, x in (("LT", tx - _s(12)), ("RT", tx + 2 * tw + _s(10) + _s(12))):
+        for btn, x in (("LT", tx - _s(12)), ("RT", tx + n * tw + _s(10) * (n - 1) + _s(12))):
             bw = _btn_size(self.fonts["hint"], btn)[0]
             draw_button(surf, self.fonts["hint"], btn, x - bw if btn == "LT" else x, ty + th // 2)
         pygame.draw.line(surf, PANEL_DIV, (px + _s(20), py + self.HEADER_H),
@@ -3615,6 +3652,8 @@ class SettingsScreen:
         clip_rect = pygame.Rect(px + 2, body_top - _s(4), pw - 4, vis_h + _s(8))
         surf.set_clip(clip_rect)
         row_h = self.ROW_H - self.ROW_GAP
+        if page == self.CONTROLS_PAGE:
+            self._draw_controls(surf, px, pw, body_top - int(self.scroll_y))
         for i, opt in enumerate(self._opts()):
             oy = body_top + i * self.ROW_H - int(self.scroll_y)
             if oy + row_h < clip_rect.top or oy > clip_rect.bottom:
@@ -3668,11 +3707,90 @@ class SettingsScreen:
             ty = body_top + int((self.scroll_y / max(1, content_h - vis_h)) * (vis_h - th))
             pygame.draw.rect(surf, C_ACCENT, (sbx, ty, _s(3), th), border_radius=2)
 
-        if self._opts()[self.cursor][1] in self.PICKABLE and not self.editing:
+        if not self._opts():
+            foot = [("D-pad", "Scroll"), ("B", "Back"), ("START", "Save & Apply")]
+        elif self._opts()[self.cursor][1] in self.PICKABLE and not self.editing:
             foot = [("A", "Browse"), ("X", "Type path"), ("B", "Back"), ("START", "Save & Apply")]
         else:
             foot = [("B", "Back"), ("START", "Save & Apply")]
         draw_panel_footer(surf, self.fonts["hint"], rect, self.FOOTER_H, foot)
+
+
+    def _draw_controls(self, surf, px, pw, top):
+        """Controls page: what every button and key does in GameClub."""
+        global _input_mode
+        font, ui, rh = self.fonts["hint"], self.fonts["ui"], self.CTRL_ROW_H
+        x1 = px + _s(40)
+        x2 = px + _s(40) + int((pw - _s(80)) * 0.27)
+        x3 = px + _s(40) + int((pw - _s(80)) * 0.53)
+        y  = top
+        for x, head in ((x1, "CONTROLLER"), (x2, "KEYBOARD"), (x3, "IN GAMECLUB")):
+            ht = font.render(head, True, C_ACCENT2)
+            surf.blit(ht, (x, y + (rh - ht.get_height()) // 2))
+        y += rh
+        mode_before = _input_mode
+        try:
+            for i, (pad, keys, desc) in enumerate(self.CONTROLS):
+                cy = y + rh // 2
+                if i % 2 == 0:
+                    draw_rounded_rect(surf, C_WHITE, pygame.Rect(px + _s(24), y + _s(3),
+                                      pw - _s(48), rh - _s(6)), radius=_s(8), alpha=10)
+                _input_mode = "pad"         # controller column: always pad glyphs
+                draw_glyph_spec(surf, font, pad, x1, cy)
+                draw_key_spec(surf, font, keys, x2, cy)
+                dt = ui.render(desc, True, C_TEXT)
+                surf.blit(dt, (x3, cy - dt.get_height() // 2))
+                y += rh
+            y += _s(14)
+            ht = font.render("OUTSIDE GAMECLUB", True, C_ACCENT2)
+            surf.blit(ht, (x1, y + (rh - ht.get_height()) // 2))
+            y += rh
+            for pad, desc in self.CONTROLS_OUTSIDE:
+                cy = y + rh // 2
+                _input_mode = "pad"
+                draw_glyph_spec(surf, font, pad, x1, cy)
+                dt = ui.render(desc, True, C_TEXT)
+                surf.blit(dt, (x3, cy - dt.get_height() // 2))
+                y += rh
+        finally:
+            _input_mode = mode_before
+        cy = y + rh // 2
+        t1 = ui.render("Press", True, C_TEXT_DIM)
+        surf.blit(t1, (x1, cy - t1.get_height() // 2))
+        kx = x1 + t1.get_width() + _s(8)
+        kx += draw_keycap(surf, font, "F1", kx, cy) + _s(8)
+        t2 = ui.render("in GameClub for the full list.", True, C_TEXT_DIM)
+        surf.blit(t2, (kx, cy - t2.get_height() // 2))
+
+
+def draw_glyph_spec(surf, font, spec, x, cy):
+    """Controller glyphs in a row: button names, "+", "/", "D-pad", "~plain text"."""
+    for t in spec:
+        if t in ("+", "/") or t.startswith("~"):
+            tt = font.render(t.lstrip("~"), True, C_TEXT_DIM)
+            surf.blit(tt, (x + _s(3), cy - tt.get_height() // 2))
+            x += tt.get_width() + _s(9)
+        elif t == "D-pad":
+            x += draw_keycap(surf, font, "D-pad", x, cy) + _s(4)
+        else:
+            x += draw_button(surf, font, t, x, cy) + _s(4)
+    return x
+
+
+def draw_key_spec(surf, font, spec, x, cy):
+    """Keyboard keycaps in a row: key names, "/" and "arrows" (all four)."""
+    for t in spec:
+        if t == "/":
+            tt = font.render(t, True, C_TEXT_DIM)
+            surf.blit(tt, (x + _s(3), cy - tt.get_height() // 2))
+            x += tt.get_width() + _s(9)
+        elif t == "arrows":
+            for d in ("left", "up", "down", "right"):
+                x += draw_keycap(surf, font, "", x, cy, arrow=d) + _s(3)
+            x += _s(1)
+        else:
+            x += draw_keycap(surf, font, t, x, cy) + _s(4)
+    return x
 
 
 class TextPrompt(SettingsScreen):
@@ -5834,11 +5952,10 @@ class App:
         t = self.fonts["title"].render(time.strftime("%H:%M"), True, C_ACCENT2)
         self.screen.blit(t, t.get_rect(midleft=(_s(20), mid_y)))
         self._clock_right = _s(20) + t.get_width()
-        self._draw_controller_status(self.width - _s(20), mid_y)
 
-    def _draw_controller_status(self, right, cy):
-        """"Controller connected" + battery %, or "Controller disconnected".
-        The text gets shorter if the tabs leave too little room."""
+    def _draw_controller_status(self, right, cy, left=0):
+        """"Controller connected" + battery %, or "Controller disconnected",
+        right-aligned at `right`. The text gets shorter if it would reach `left`."""
         font = self.fonts["hint"]
         bat_w = 0
         if self.joy:
@@ -5850,7 +5967,7 @@ class App:
             col, words = C_GREEN, ("Controller connected", "Connected")
         else:
             col, words = C_TEXT_DIM, ("Controller disconnected", "Disconnected")
-        room = right - getattr(self, "_tabs_right", 0) - _s(24)
+        room = right - left - _s(24)
         txt = next((w for w in words if font.size(w)[0] + _s(16) <= room), "")
         dot_r = _s(4)
         if txt:
@@ -6139,24 +6256,22 @@ class App:
             hints = [("A", "Launch"), ("X", "Options"), ("Y", "Cover"),
                      ("VIEW", self._rail_noun()), ("START", "Power")]
             trig  = [("LT", ""), ("RT", "Previous / next")]
-            room  = self.width - _s(40) - draw_keycap(pygame.Surface((1, 1)), font, "F1", 0, 0)
+            room  = self.width - _s(40) - self._status_width(font)
             if len(self._group_list()) > 1 and \
-                    hints_width(font, hints[:4] + trig + hints[4:]) + _s(140) < room:
+                    hints_width(font, hints[:4] + trig + hints[4:]) + _s(40) < room:
                 hints = hints[:4] + trig + hints[4:]
         else:
             hints = [("A", "Launch"), ("X", "Options"), ("Y", "Cover"),
                      ("VIEW", "Manage"), ("START", "Power")]
         draw_hints(self.screen, font, hints, _s(20), mid)
         hints_end = _s(20) + hints_width(font, hints)
-        # F1 opens the full keyboard-shortcuts list (shown only if it fits)
-        for label in ("Keyboard shortcuts", "Keys"):
-            kw = draw_keycap(pygame.Surface((1, 1)), font, "F1", 0, 0) + _s(_HINT_GAP_IN) + font.size(label)[0]
-            x  = self.width - kw - _s(20)
-            if x > hints_end + _s(20):
-                x += draw_keycap(self.screen, font, "F1", x, mid) + _s(_HINT_GAP_IN)
-                lt = font.render(label, True, C_TEXT_DIM)
-                self.screen.blit(lt, (x, mid - lt.get_height() // 2))
-                break
+        # right side: controller connected / disconnected + battery
+        self._draw_controller_status(self.width - _s(20), mid, left=hints_end)
+
+    def _status_width(self, font):
+        """Room the controller status needs at full length (for laying out hints)."""
+        words = "Controller connected" if self.joy else "Controller disconnected"
+        return font.size(words)[0] + _s(16) + (_s(110) if self.joy else 0)
 
     KEY_HELP = [
         ("arrows",            "Move"),

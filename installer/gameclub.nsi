@@ -17,12 +17,12 @@ SetCompressorDictSize 32
 ;--------------------------------
 ; Version info embedded in the EXE
 
-VIProductVersion "1.1.0.0"
+VIProductVersion "1.2.0.0"
 VIAddVersionKey "ProductName"     "GameClub"
-VIAddVersionKey "ProductVersion"  "1.1.0"
+VIAddVersionKey "ProductVersion"  "1.2.0"
 VIAddVersionKey "CompanyName"     "Nikola Stojadinovic"
 VIAddVersionKey "FileDescription" "GameClub Installer"
-VIAddVersionKey "FileVersion"     "1.1.0"
+VIAddVersionKey "FileVersion"     "1.2.0"
 VIAddVersionKey "LegalCopyright"  "Copyright (c) 2026 Nikola Stojadinovic"
 
 ;--------------------------------
@@ -124,13 +124,13 @@ Section "GameClub (required)" SecMain
 
     ; Write install path to registry
     WriteRegStr HKLM "Software\GameClub" "InstallPath" "$INSTDIR"
-    WriteRegStr HKLM "Software\GameClub" "Version"     "1.1.0"
+    WriteRegStr HKLM "Software\GameClub" "Version"     "1.2.0"
 
     ; Add/Remove Programs entry
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
                   "DisplayName"     "GameClub"
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
-                  "DisplayVersion"  "1.1.0"
+                  "DisplayVersion"  "1.2.0"
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
                   "Publisher"       "Nikola Stojadinovic"
     WriteRegStr   HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GameClub" \
