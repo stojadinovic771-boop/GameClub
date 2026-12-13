@@ -3,6 +3,10 @@
 **A couch-friendly game launcher for Windows, built for a controller.**
 Put your games, emulators and apps on one big-screen menu, launch them with the pad, and keep using the pad everywhere else in Windows — as a mouse and a keyboard.
 
+Just put the shortcuts to your games, emulators and apps in one folder. GameClub reads and sorts them into Apps, PC Games and Emulation, adds cover art, and shows them all on one big screen.
+
+The cover art comes from SteamGridDB once you enter a free API key, or you can choose your own covers with Y.
+
 > Free for personal and other noncommercial use — see [License](#license).
 
 ![PC Games tab](docs/screenshots/01_pc_games.png)
